@@ -38,9 +38,11 @@ SITE_NAME = "RedNote Video Transcript"
 ALLOWED_HOSTS = {
     "xhslink.com", "www.xhslink.com",
     "xiaohongshu.com", "www.xiaohongshu.com",
-    "rednote.com", "www.rednote.com",
+    "rednote.com", "www.rednote.com", "r.rednote.com",
     "xhslink.cn", "www.xhslink.cn",
 }
+ALLOWED_HOST_SUFFIXES = (".rednote.com", ".xiaohongshu.com",
+                         ".xhslink.com", ".xhslink.cn")
 ALLOWED_EXT = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v",
                ".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac"}
 URL_RE = re.compile(r"https?://[^\s\"'<>，。、）)]+", re.IGNORECASE)
@@ -140,7 +142,7 @@ def extract_url(text):
     for raw in candidates:
         url = raw.rstrip(".,;:!?")
         host = (urlparse(url).hostname or "").lower()
-        if host in ALLOWED_HOSTS:
+        if host in ALLOWED_HOSTS or host.endswith(ALLOWED_HOST_SUFFIXES):
             return url, None
     return None, ("That link is not a RedNote/Xiaohongshu link. This tool only "
                   "works with RedNote links (xhslink.com or xiaohongshu.com).")
@@ -181,6 +183,19 @@ def download_video(url, workdir, height=480):
     files = [os.path.join(workdir, f) for f in os.listdir(workdir)
              if f.startswith("source.")]
     if proc.returncode != 0 or not files:
+        # Fallback: newer r.rednote.com share links may not be understood
+        # by yt-dlp; take the original MP4 straight from the note page.
+        try:
+            _imgs, vids = fetch_note_media(url)
+        except Exception:
+            vids = []
+        for cand in vids:
+            dest = os.path.join(workdir, "source.mp4")
+            try:
+                if _download_media(cand, dest, 80 * 1024 * 1024) > 8000:
+                    return dest
+            except Exception:
+                continue
         raise RuntimeError(friendly_download_error(proc.stderr + proc.stdout))
     return files[0]
 
@@ -362,7 +377,8 @@ import urllib.request
 import zipfile
 
 MEDIA_HOST_SUFFIXES = (".xhscdn.com", ".xiaohongshu.com", ".rednote.com",
-                       "xhscdn.com", "xiaohongshu.com")
+                       ".rednotecdn.com",
+                       "xhscdn.com", "xiaohongshu.com", "rednotecdn.com")
 IMG_EXT = (".jpg", ".jpeg", ".png", ".webp")
 VID_EXT = (".mp4", ".mov", ".m4v")
 
@@ -452,7 +468,15 @@ def fetch_note_media(url):
             "be expired or login-gated, or the note may not contain pictures. "
             "Open the note in the RedNote app, tap Share -> Copy Link, and "
             "paste the fresh link.")
-    return images[:20], videos[:10]
+    def _dedupe(urls):
+        seen, out = set(), []
+        for u in urls:
+            key = urlparse(u).path
+            if key not in seen:
+                seen.add(key)
+                out.append(u)
+        return out
+    return _dedupe(images)[:20], _dedupe(videos)[:10]
 
 
 def _download_media(url, dest, max_bytes):
@@ -543,6 +567,19 @@ def build_downloader_outputs(url, workdir, outdir):
         video_path = download_source_video(url, workdir)
     except RuntimeError:
         pass
+    if not video_path and media_videos:
+        # yt-dlp may not know the newer rednote.com share domain; the note
+        # page itself carries the original MP4 on the RedNote CDN.
+        for cand in media_videos:
+            dest = os.path.join(workdir, "video-direct.mp4")
+            try:
+                size = _download_media(cand, dest,
+                                       MAX_DOWNLOAD_MB * 1024 * 1024)
+                if size > 8000:
+                    video_path = dest
+                    break
+            except Exception:
+                continue
     if not video_path and not images and not media_videos:
         raise RuntimeError(
             "Nothing could be downloaded from that link. It may be expired "
